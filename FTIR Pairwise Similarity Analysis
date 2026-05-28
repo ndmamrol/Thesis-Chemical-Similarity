@@ -1,0 +1,530 @@
+"""
+FTIR Pairwise Similarity Analysis
+
+This script:
+1. Finds the highest-version corrected FTIR spectra.
+2. Detects FTIR peak positions.
+3. Computes pairwise peak-position similarity.
+4. Computes pairwise Pearson correlation similarity.
+5. Exports similarity tables.
+6. Generates overlay plots for the top matching spectra.
+
+"""
+
+from pathlib import Path
+import re
+from itertools import combinations
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from scipy.signal import find_peaks
+
+
+# ============================================================
+# User settings
+# ============================================================
+
+DATA_FOLDER = Path()
+
+XMIN = 500
+XMAX = 2000
+
+PEAK_PROMINENCE = 0.002
+PEAK_MATCH_TOLERANCE = 1.0
+
+TOP_N_PLOTS = 10
+
+
+# ============================================================
+# Helper functions
+# ============================================================
+
+def find_highest_version_files(base_folder: Path) -> dict:
+    """
+    Find highest-version corrected FTIR files.
+
+    Expected filename format:
+        adv##_v#_corrected.csv
+    """
+    pattern = re.compile(
+        r"adv(\d+)_v(\d+)_corrected\.csv",
+        re.IGNORECASE,
+    )
+
+    highest_files = {}
+
+    for file_path in base_folder.rglob("*.csv"):
+
+        match = pattern.match(file_path.name)
+
+        if not match:
+            continue
+
+        adv_number = int(match.group(1))
+        version = int(match.group(2))
+
+        if (
+            adv_number not in highest_files
+            or version > highest_files[adv_number][1]
+        ):
+            highest_files[adv_number] = (
+                file_path,
+                version,
+            )
+
+    return {
+        adv: data[0]
+        for adv, data in highest_files.items()
+    }
+
+
+def load_scan(file_path: Path) -> pd.DataFrame:
+    """
+    Load FTIR spectrum CSV.
+    """
+    df = pd.read_csv(file_path, header=None)
+
+    df[0] = pd.to_numeric(
+        df[0],
+        errors="coerce",
+    )
+
+    df[1] = pd.to_numeric(
+        df[1],
+        errors="coerce",
+    )
+
+    return df.dropna(subset=[0, 1])
+
+
+def detect_peaks_in_window(
+    df: pd.DataFrame,
+    xmin: float,
+    xmax: float,
+    prominence: float,
+) -> np.ndarray:
+    """
+    Detect FTIR peak positions within a wavenumber range.
+    """
+    df_clip = df[
+        (df[0] >= xmin) &
+        (df[0] <= xmax)
+    ].copy()
+
+    x = df_clip[0].values
+    y = df_clip[1].values
+
+    peak_indices, _ = find_peaks(
+        y,
+        prominence=prominence,
+    )
+
+    return x[peak_indices]
+
+
+# ============================================================
+# Peak-position similarity
+# ============================================================
+
+def compute_peak_similarity(
+    peak_positions_1: np.ndarray,
+    peak_positions_2: np.ndarray,
+    tolerance: float,
+) -> float:
+    """
+    Compute peak-position similarity score.
+    """
+    matched = sum(
+        np.any(np.abs(peak_positions_2 - peak) <= tolerance)
+        for peak in peak_positions_1
+    )
+
+    union = (
+        len(peak_positions_1)
+        + len(peak_positions_2)
+        - matched
+    )
+
+    if union == 0:
+        return np.nan
+
+    return matched / union
+
+
+def rank_by_peak_positions(
+    base_folder: Path,
+) -> pd.DataFrame:
+    """
+    Rank all spectra by peak-position similarity.
+    """
+    files = find_highest_version_files(base_folder)
+
+    scans = {
+        adv: load_scan(path)
+        for adv, path in files.items()
+    }
+
+    peak_dict = {
+        adv: detect_peaks_in_window(
+            df,
+            xmin=XMIN,
+            xmax=XMAX,
+            prominence=PEAK_PROMINENCE,
+        )
+        for adv, df in scans.items()
+    }
+
+    records = []
+
+    for (
+        (adv1, peaks1),
+        (adv2, peaks2),
+    ) in combinations(peak_dict.items(), 2):
+
+        similarity = compute_peak_similarity(
+            peaks1,
+            peaks2,
+            tolerance=PEAK_MATCH_TOLERANCE,
+        )
+
+        records.append(
+            {
+                "adv1": int(adv1),
+                "adv2": int(adv2),
+                "peak_similarity": similarity,
+            }
+        )
+
+    return (
+        pd.DataFrame(records)
+        .sort_values(
+            "peak_similarity",
+            ascending=False,
+        )
+        .reset_index(drop=True)
+    )
+
+
+# ============================================================
+# Pearson correlation similarity
+# ============================================================
+
+def compute_pearson(
+    df1: pd.DataFrame,
+    df2: pd.DataFrame,
+    xmin: float,
+    xmax: float,
+) -> float:
+    """
+    Compute Pearson correlation between spectra.
+    """
+    df1f = df1[
+        (df1[0] >= xmin) &
+        (df1[0] <= xmax)
+    ]
+
+    df2f = df2[
+        (df2[0] >= xmin) &
+        (df2[0] <= xmax)
+    ]
+
+    merged = pd.merge(
+        df1f,
+        df2f,
+        on=0,
+        suffixes=("_1", "_2"),
+    )
+
+    if merged.shape[0] < 2:
+        return np.nan
+
+    return np.corrcoef(
+        merged["1_1"],
+        merged["1_2"],
+    )[0, 1]
+
+
+def rank_by_pearson_similarity(
+    base_folder: Path,
+) -> pd.DataFrame:
+    """
+    Rank all spectra by Pearson correlation.
+    """
+    files = find_highest_version_files(base_folder)
+
+    scans = {
+        adv: load_scan(path)
+        for adv, path in files.items()
+    }
+
+    records = []
+
+    for (
+        (adv1, df1),
+        (adv2, df2),
+    ) in combinations(scans.items(), 2):
+
+        correlation = compute_pearson(
+            df1,
+            df2,
+            xmin=XMIN,
+            xmax=XMAX,
+        )
+
+        records.append(
+            {
+                "adv1": int(adv1),
+                "adv2": int(adv2),
+                "pearson_r": correlation,
+            }
+        )
+
+    return (
+        pd.DataFrame(records)
+        .sort_values(
+            "pearson_r",
+            ascending=False,
+        )
+        .reset_index(drop=True)
+    )
+
+
+# ============================================================
+# Plotting functions
+# ============================================================
+
+def plot_peak_similarity(
+    df1: pd.DataFrame,
+    df2: pd.DataFrame,
+    peaks1: np.ndarray,
+    peaks2: np.ndarray,
+    adv1: int,
+    adv2: int,
+    similarity: float,
+    save_path: Path,
+) -> None:
+    """
+    Plot spectra with detected peaks.
+    """
+    x1 = df1[0].values
+    y1 = df1[1].values
+
+    x2 = df2[0].values
+    y2 = df2[1].values
+
+    plt.figure(figsize=(8, 4))
+
+    plt.plot(x1, y1, "-", label=f"adv{adv1}")
+    plt.plot(x2, y2, "--", label=f"adv{adv2}")
+
+    y_peaks1 = [
+        y1[list(x1).index(px)]
+        for px in peaks1
+    ]
+
+    y_peaks2 = [
+        y2[list(x2).index(px)]
+        for px in peaks2
+    ]
+
+    plt.scatter(
+        peaks1,
+        y_peaks1,
+        marker="o",
+        label=f"Peaks adv{adv1}",
+    )
+
+    plt.scatter(
+        peaks2,
+        y_peaks2,
+        marker="x",
+        label=f"Peaks adv{adv2}",
+    )
+
+    plt.gca().invert_xaxis()
+
+    plt.xlabel("Wavenumber")
+    plt.ylabel("Intensity")
+
+    plt.title(
+        f"Peak similarity: adv{adv1} vs adv{adv2}\n"
+        f"Similarity = {similarity:.3f}"
+    )
+
+    plt.legend(ncol=2)
+
+    plt.tight_layout()
+
+    plt.savefig(save_path.with_suffix(".png"))
+    plt.savefig(save_path.with_suffix(".pdf"))
+
+    plt.close()
+
+
+def plot_pearson_similarity(
+    df1: pd.DataFrame,
+    df2: pd.DataFrame,
+    adv1: int,
+    adv2: int,
+    correlation: float,
+    save_path: Path,
+) -> None:
+    """
+    Plot normalized spectra for Pearson comparison.
+    """
+    df1 = df1.copy()
+    df2 = df2.copy()
+
+    df1[1] /= df1[1].max()
+    df2[1] /= df2[1].max()
+
+    plt.figure(figsize=(8, 4))
+
+    plt.plot(
+        df1[0],
+        df1[1],
+        "-",
+        label=f"adv{adv1}",
+    )
+
+    plt.plot(
+        df2[0],
+        df2[1],
+        "--",
+        label=f"adv{adv2}",
+    )
+
+    plt.gca().invert_xaxis()
+
+    plt.xlabel("Wavenumber")
+    plt.ylabel("Normalized Intensity")
+
+    plt.title(
+        f"Pearson correlation: adv{adv1} vs adv{adv2}\n"
+        f"r = {correlation:.3f}"
+    )
+
+    plt.legend()
+
+    plt.tight_layout()
+
+    plt.savefig(save_path.with_suffix(".png"))
+    plt.savefig(save_path.with_suffix(".pdf"))
+
+    plt.close()
+
+
+# ============================================================
+# Main workflow
+# ============================================================
+
+def main() -> None:
+
+    peak_output_dir = DATA_FOLDER / "plots_peak"
+    pearson_output_dir = DATA_FOLDER / "plots_pearson"
+
+    peak_output_dir.mkdir(exist_ok=True)
+    pearson_output_dir.mkdir(exist_ok=True)
+
+    files = find_highest_version_files(DATA_FOLDER)
+
+    # --------------------------------------------------------
+    # Peak-position similarity
+    # --------------------------------------------------------
+    peak_df = rank_by_peak_positions(DATA_FOLDER)
+
+    peak_csv = DATA_FOLDER / "adv_similarity_peak.csv"
+
+    peak_df.to_csv(peak_csv, index=False)
+
+    print(f"Saved peak similarity table:\n{peak_csv}")
+
+    for _, row in (
+        peak_df
+        .dropna(subset=["peak_similarity"])
+        .head(TOP_N_PLOTS)
+        .iterrows()
+    ):
+
+        adv1 = row["adv1"]
+        adv2 = row["adv2"]
+
+        similarity = row["peak_similarity"]
+
+        df1 = load_scan(files[adv1])
+        df2 = load_scan(files[adv2])
+
+        peaks1 = detect_peaks_in_window(
+            df1,
+            XMIN,
+            XMAX,
+            PEAK_PROMINENCE,
+        )
+
+        peaks2 = detect_peaks_in_window(
+            df2,
+            XMIN,
+            XMAX,
+            PEAK_PROMINENCE,
+        )
+
+        save_path = (
+            peak_output_dir /
+            f"adv{adv1}_vs_adv{adv2}_peaks"
+        )
+
+        plot_peak_similarity(
+            df1,
+            df2,
+            peaks1,
+            peaks2,
+            adv1,
+            adv2,
+            similarity,
+            save_path,
+        )
+
+    # --------------------------------------------------------
+    # Pearson similarity
+    # --------------------------------------------------------
+    pearson_df = rank_by_pearson_similarity(DATA_FOLDER)
+
+    pearson_csv = DATA_FOLDER / "adv_similarity_pearson.csv"
+
+    pearson_df.to_csv(pearson_csv, index=False)
+
+    print(f"Saved Pearson similarity table:\n{pearson_csv}")
+
+    for _, row in (
+        pearson_df
+        .dropna(subset=["pearson_r"])
+        .head(TOP_N_PLOTS)
+        .iterrows()
+    ):
+
+        adv1 = row["adv1"]
+        adv2 = row["adv2"]
+
+        correlation = row["pearson_r"]
+
+        df1 = load_scan(files[adv1])
+        df2 = load_scan(files[adv2])
+
+        save_path = (
+            pearson_output_dir /
+            f"pearson_adv{adv1}_vs_adv{adv2}"
+        )
+
+        plot_pearson_similarity(
+            df1,
+            df2,
+            adv1,
+            adv2,
+            correlation,
+            save_path,
+        )
+
+
+if __name__ == "__main__":
+    main()
